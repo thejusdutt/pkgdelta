@@ -89,14 +89,15 @@ def test_pnpm_peer_suffixes_and_git(tmp_path):
 
 def test_npm_skips_workspaces_and_reports_git(tmp_path):
     got = lock(tmp_path, "package-lock.json", {"lockfileVersion": 3, "packages": {
-        "": {"name": "app", "version": "1.0.0"},
+        "": {"name": "app", "version": "1.0.0", "dependencies": {"reg": "github:x/registry", "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3.tgz"}},
         "packages/ui": {"name": "@acme/ui", "version": "1.0.0"},
         "node_modules/@acme/ui": {"resolved": "packages/ui", "link": True},
         "node_modules/safe": {"name": "evil-pkg", "version": "1.0.0", "resolved": "https://registry.npmjs.org/evil-pkg/-/evil-pkg-1.0.0.tgz"},
         "packages/ui/node_modules/ms": {"version": "2.1.3"},
-        "node_modules/reg": {"version": "1.0.0", "resolved": "git+ssh://git@github.com/x/registry.git#abc"}}})
+        "node_modules/reg": {"version": "1.0.0", "resolved": "git+ssh://git@github.com/x/registry.git#abc"},
+        "node_modules/xlsx": {"version": "0.20.3", "resolved": "https://cdn.sheetjs.com/xlsx-0.20.3.tgz", "integrity": "sha512-x"}}})
     assert got.packages == {("evil-pkg", "1.0.0"), ("ms", "2.1.3")}
-    assert got.outside == {"reg@git+ssh://git@github.com/x/registry.git#abc"}
+    assert got.outside == {"reg@git+ssh://git@github.com/x/registry.git#abc", "xlsx@https://cdn.sheetjs.com/xlsx-0.20.3.tgz"}
 
 
 def test_npm_v1_alias(tmp_path):
@@ -156,3 +157,47 @@ def test_pnpm_12_json_document(tmp_path, prefix):
 def test_unknown_pnpm_layout_is_an_error(tmp_path, text):
     with pytest.raises(lockfile.LockfileError):
         lock(tmp_path, "pnpm-lock.yaml", text)
+
+
+SHA = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"
+SHA_B64 = "sha1-qUqP5cyxm6YcTAhz05Hph5gvu9M="
+
+
+@pytest.mark.parametrize("name,text", [
+    ("package-lock.json", '{"lockfileVersion": 3, "packages": {"node_modules/ms": {"version": "2.1.3", "resolved": "https://x.dev/ms.tgz", "integrity": "sha512-A sha1-B"}}}'),
+    ("package-lock.json", '{"lockfileVersion": 1, "dependencies": {"ms": {"version": "2.1.3", "resolved": "https://x.dev/ms.tgz", "integrity": "sha512-A sha1-B"}}}'),
+    ("yarn.lock", '# yarn lockfile v1\n\nms@^2:\n  version "2.1.3"\n  resolved "https://x.dev/ms.tgz"\n  integrity "sha512-A sha1-B"\n'),
+    ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\npackages:\n\n  ms@2.1.3:\n    resolution: {integrity: 'sha512-A sha1-B', tarball: https://x.dev/ms.tgz}\n"),
+    ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\npackages:\n\n  ms@2.1.3:\n    resolution:\n      integrity: 'sha512-A sha1-B'\n      tarball: https://x.dev/ms.tgz\n"),
+    ("pnpm-lock.yaml", '{"lockfileVersion": "13.0", "projects": {}, "packages": {"ms@2.1.3": {"integrity": "sha512-A sha1-B", "resolution": {"tarball": "https://x.dev/ms.tgz"},},},}'),
+])
+def test_checksum_and_url_are_read(tmp_path, name, text):
+    got = lock(tmp_path, name, text)
+    assert got.pins == {("ms", "2.1.3"): {lockfile.Pin(frozenset({"sha512-A", "sha1-B"}), "https://x.dev/ms.tgz")}}
+
+
+def test_yarn_v1_sha1_in_url(tmp_path):
+    got = lock(tmp_path, "yarn.lock", f'# yarn lockfile v1\n\nms@^2:\n  version "2.1.3"\n  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz#{SHA}"\n')
+    (pin,), = got.pins.values()
+    assert pin.hashes == {SHA_B64}
+
+
+def test_repinned(tmp_path):
+    def one(**meta):
+        return lock(tmp_path, "l.json", {"lockfileVersion": 3, "packages": {"node_modules/ms": {"version": "2.1.3", **meta}}})
+    a = one(integrity="sha512-A", resolved="https://registry.npmjs.org/ms/-/ms-2.1.3.tgz")
+    assert lockfile.repinned(a, a) == []
+    assert lockfile.repinned(a, one(integrity="sha512-A", resolved="https://mirror.corp/ms-2.1.3.tgz")) == []
+    assert lockfile.repinned(a, one(integrity="sha512-B")) == [("ms", "2.1.3")]
+    assert lockfile.repinned(a, one(resolved="https://x.dev/ms.tgz")) == [("ms", "2.1.3")]
+
+
+@pytest.mark.parametrize("res", ["{'integrity': 'sha512-A', \"tarball\": https://x.dev/ms.tgz}", "{tarball: https://x.dev/ms.tgz, integrity: sha512-A}"])
+def test_pnpm_quoting_does_not_hide_the_pin(tmp_path, res):
+    got = lock(tmp_path, "pnpm-lock.yaml", f"lockfileVersion: '9.0'\n\npackages:\n\n  ms@2.1.3:\n    resolution: {res}\n    engines: {{node: '*'}}\n\nsnapshots:\n\n  ms@2.1.3: {{}}\n")
+    assert got.pins == {("ms", "2.1.3"): {lockfile.Pin(frozenset({"sha512-A"}), "https://x.dev/ms.tgz")}}
+
+
+def test_pnpm_without_a_checksum_is_unverified(tmp_path):
+    got = lock(tmp_path, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n\npackages:\n\n  ms@2.1.3:\n    resolution: {\"int\\x65grity\": sha512-A}\n")
+    assert got.pins == {("ms", "2.1.3"): {lockfile.Pin(frozenset())}}

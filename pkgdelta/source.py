@@ -83,9 +83,9 @@ def packument(name: str, max_age: float = 6 * 3600, offline: bool = False) -> di
     return json.loads(data)
 
 
-def tarball_bytes(name: str, version: str, url: str | None = None) -> bytes:
+def tarball_bytes(name: str, version: str, url: str | None = None, fresh: bool = False) -> bytes:
     path = CACHE / "tarballs" / name.replace("/", "__") / f"{version}.tgz"
-    if path.exists() and path.stat().st_size:
+    if not fresh and path.exists() and path.stat().st_size:
         return path.read_bytes()
     if url is None:
         base = name.split("/")[-1]
@@ -93,6 +93,20 @@ def tarball_bytes(name: str, version: str, url: str | None = None) -> bytes:
     data = _get(url)
     _atomic_write(path, data)
     return data
+
+
+def is_registry_url(url: str, name: str, version: str) -> bool:
+    """Whether url is where the npm registry (or PKGDELTA_REGISTRY) serves this version."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host, port = u.hostname, u.port
+    except ValueError:
+        return False
+    if host not in ("registry.npmjs.org", "registry.yarnpkg.com", urllib.parse.urlsplit(REGISTRY).hostname):
+        return False
+    if port not in (None, 80, 443, urllib.parse.urlsplit(REGISTRY).port):
+        return False
+    return urllib.parse.unquote(u.path).endswith(f"/{name}/-/{name.split('/')[-1]}-{version}.tgz")
 
 
 def _strip_root(path: str) -> str:
