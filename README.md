@@ -105,11 +105,11 @@ Packages that aren't on the registry (private ones) are listed but don't fail th
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: thejusdutt/pkgdelta@v0.1.0
+- uses: thejusdutt/pkgdelta@v0.2.0
   with:
     lockfile: package-lock.json   # or pnpm-lock.yaml / yarn.lock
     # mode: audit                 # check every locked version, not only the changed ones
-    # allow-errors: true          # pass when the registry or OSV can't be reached (after v0.1.0)
+    # allow-errors: true          # pass when the registry or OSV can't be reached
 ```
 
 On a pull request or push it checks only the versions the lockfile change brings in. This repo's own CI runs the action against a lockfile that pins `chalk@5.6.1` and checks that the build fails.
