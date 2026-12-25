@@ -56,6 +56,10 @@ Because these changes were made after seeing the 2026 results, the v2 numbers on
 
 Train macro recall stays at 79.1% because three of its eleven "campaigns" are single samples with no payload (see below). Every train sample that carries a payload is blocked.
 
+**One rule fix after v2**
+
+The `exfil_service` patterns for ngrok and `trycloudflare.com` tunnels had a typo (they needed two dots in a row), so they never matched in v1 or v2. The repaired pattern was run on the new version of all 6,707 benign pairs: 0 hits. The malicious sets were not re-run, so every number on this page is still from v2 as shipped in v0.1.0.
+
 ## Against GuardDog
 
 [GuardDog](https://github.com/DataDog/guarddog) was the best open-source scanner in the March 2026 benchmark (93% F1 on standalone packages); version 3.2.0 was used here. It scans one version at a time. It ran in its own Docker image on the same malicious samples and on a fixed random 1,500 of the benign updates (the new version of each pair). Three GuardDog thresholds are shown so the comparison doesn't depend on picking one.

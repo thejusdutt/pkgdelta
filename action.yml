@@ -11,8 +11,11 @@ inputs:
     description: "diff: check only versions the change brings in (default). audit: check every locked version."
     default: diff
   base-ref:
-    description: Git ref to compare against in diff mode. Defaults to the pull request base, then HEAD~1.
+    description: Git ref to compare against in diff mode. Defaults to the pull request base, then the commit before the push, then HEAD~1.
     default: ""
+  allow-errors:
+    description: "true: pass even when some checks could not be completed, e.g. the registry was unreachable."
+    default: "false"
 runs:
   using: composite
   steps:
@@ -27,16 +30,27 @@ runs:
       env:
         LOCK: ${{ inputs.lockfile }}
         MODE: ${{ inputs.mode }}
-        BASE: ${{ inputs.base-ref || github.event.pull_request.base.sha || 'HEAD~1' }}
+        BASE: ${{ inputs.base-ref || github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        ALLOW_ERRORS: ${{ inputs.allow-errors }}
       run: |
+        FLAGS=()
+        if [ "$ALLOW_ERRORS" = "true" ]; then FLAGS+=(--allow-errors); fi
         if [ "$MODE" = "audit" ]; then
-          pkgdelta audit "$LOCK"
+          pkgdelta audit "${FLAGS[@]}" "$LOCK"
           exit $?
         fi
-        git fetch --quiet --depth=1 origin "$BASE" 2>/dev/null || true
+        # The first push of a branch has an all-zero "before": compare with the
+        # default branch. The first push of the default branch checks everything.
+        if [[ "$BASE" =~ ^0+$ && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+          BASE="$DEFAULT_BRANCH"
+        fi
+        if ! git rev-parse --quiet --verify "$BASE^{commit}" >/dev/null; then
+          if git fetch --quiet --depth=1 origin "$BASE" 2>/dev/null; then BASE=FETCH_HEAD; fi
+        fi
         if ! git show "$BASE:$LOCK" > "$RUNNER_TEMP/old-lock" 2>/dev/null; then
           echo "No $LOCK at $BASE; checking every locked version instead."
-          pkgdelta audit "$LOCK"
+          pkgdelta audit "${FLAGS[@]}" "$LOCK"
         else
-          pkgdelta diff "$RUNNER_TEMP/old-lock" "$LOCK"
+          pkgdelta diff "${FLAGS[@]}" "$RUNNER_TEMP/old-lock" "$LOCK"
         fi

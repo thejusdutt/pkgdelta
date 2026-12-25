@@ -88,7 +88,15 @@ pkgdelta audit package-lock.json            # every locked version (incident res
 pkgdelta local ./my-pkg-1.2.3.tgz           # before you publish: compare with your last release
 ```
 
-`--json` for machine output, `--no-osv` to skip the OSV lookup, `--against <version>` to pick the baseline yourself. Lockfiles: npm (v1–v3), pnpm, yarn. A private registry: set `PKGDELTA_REGISTRY`.
+`--json` for machine output, `--no-osv` to skip the OSV lookup, `--against <version>` to pick the baseline yourself. Lockfiles: npm (v1–v3), pnpm (up to the pnpm 12 format), yarn (classic and Berry). A private registry: set `PKGDELTA_REGISTRY`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing blocked |
+| 1 | At least one version is blocked |
+| 2 | The check is incomplete: the lockfile can't be read, or the registry or OSV can't be reached. `--allow-errors` turns this into 0 |
+
+Packages that aren't on the registry (private ones) are listed but don't fail the check. Git and URL dependencies in the lockfile aren't checked; they are named on stderr.
 
 **In CI (GitHub Actions)**
 
@@ -99,9 +107,10 @@ pkgdelta local ./my-pkg-1.2.3.tgz           # before you publish: compare with y
   with:
     lockfile: package-lock.json   # or pnpm-lock.yaml / yarn.lock
     # mode: audit                 # check every locked version, not only the changed ones
+    # allow-errors: true          # pass when the registry or OSV can't be reached (after v0.1.0)
 ```
 
-On a pull request it checks only the versions the lockfile change brings in. This repo's own CI runs the action against a lockfile that pins `chalk@5.6.1` and checks that the build fails.
+On a pull request or push it checks only the versions the lockfile change brings in. This repo's own CI runs the action against a lockfile that pins `chalk@5.6.1` and checks that the build fails.
 
 **For maintainers**: run `pkgdelta local` on the output of `npm pack` as the last step before `npm publish`. The TanStack (2026) and `keyv` (2026) malicious releases were built by the projects' own CI, with valid provenance. A check in that pipeline that compares what is about to ship with what shipped last time would have failed the build.
 

@@ -13,6 +13,7 @@ import pathlib
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -43,12 +44,13 @@ def _get(url: str, tries: int = 4) -> bytes:
             req = urllib.request.Request(url, headers={"User-Agent": "pkgdelta"})
             return urllib.request.urlopen(req, timeout=120).read()
         except urllib.error.HTTPError as e:
-            if e.code == 404:
-                raise
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                raise  # asking again won't change the answer
             err = e
         except Exception as e:
             err = e
-        time.sleep(1.5 * (i + 1))
+        if i + 1 < tries:
+            time.sleep(1.5 * (i + 1))
     raise err
 
 
@@ -143,9 +145,11 @@ def from_dir(path: str | os.PathLike) -> Package:
     root = pathlib.Path(path)
     files = {}
     for p in root.rglob("*"):
-        if p.is_file() and "node_modules" not in p.parts:
-            rel = p.relative_to(root).as_posix()
-            files[rel] = b"" if p.stat().st_size > MAX_FILE else p.read_bytes()
+        rel = p.relative_to(root)
+        # look only at the path inside the package: the package itself may sit
+        # under some node_modules
+        if p.is_file() and not {"node_modules", ".git"} & set(rel.parts):
+            files[rel.as_posix()] = b"" if p.stat().st_size > MAX_FILE else p.read_bytes()
     man = _manifest(files)
     return Package(man.get("name", "?"), man.get("version", "?"), files, man)
 
