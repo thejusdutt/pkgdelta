@@ -5,7 +5,8 @@
   pkgdelta audit <lockfile>
   pkgdelta local <package.tgz | package-dir>   (before you publish)
 
-Exit code 1 when any version is blocked, 0 otherwise, 2 on usage errors.
+Exit codes: 0 nothing blocked, 1 a version is blocked, 2 the check could not be
+completed (unreadable lockfile, registry or OSV unreachable) or wrong usage.
 """
 from __future__ import annotations
 
@@ -14,6 +15,9 @@ import concurrent.futures as cf
 import datetime as dt
 import json
 import sys
+import time
+import urllib.error
+import urllib.request
 
 from . import delta, lockfile, rules, semver, source
 
@@ -41,8 +45,10 @@ def predecessor(pack: dict, version: str) -> str | None:
 def dep_lookup(name: str, published: str | None):
     try:
         pack = source.packument(name)
-    except Exception:
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
     created = rules.first_published(pack)
     if not created or not published:
         return None
@@ -52,21 +58,47 @@ def dep_lookup(name: str, published: str | None):
     return (b - a).total_seconds() / 86400, hooks, rules._maintainers(pack)
 
 
-def osv_malicious(items: list[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
-    """Known-malicious versions from OSV (MAL- ids), one batch request per 1000."""
-    import urllib.request
-    out: dict[tuple[str, str], list[str]] = {}
-    for i in range(0, len(items), 1000):
-        chunk = items[i:i + 1000]
-        body = json.dumps({"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}).encode()
+def evaluate(d: delta.Delta) -> dict:
+    """Run the rules. If a new dependency can't be looked up, keep the other
+    findings and mark the result incomplete."""
+    failed = []
+
+    def lookup(name, published):
+        try:
+            return dep_lookup(name, published)
+        except Exception as e:
+            failed.append(f"could not look up new dependency {name}: {type(e).__name__}: {e}")
+            return None
+
+    out = rules.evaluate(d, lookup).as_dict()
+    if failed:
+        out["incomplete"] = "; ".join(failed)
+    return out
+
+
+def _osv_batch(chunk: list[tuple[str, str]], tries: int = 3) -> list[dict]:
+    body = json.dumps({"queries": [{"package": {"name": n, "ecosystem": "npm"}, "version": v} for n, v in chunk]}).encode()
+    for i in range(tries):
         try:
             req = urllib.request.Request("https://api.osv.dev/v1/querybatch", data=body,
                                          headers={"Content-Type": "application/json"})
             res = json.load(urllib.request.urlopen(req, timeout=120)).get("results", [])
-        except Exception as e:
-            print(f"  (OSV lookup failed: {e})", file=sys.stderr)
-            return out
-        for (n, v), r in zip(chunk, res):
+            if len(res) != len(chunk):
+                raise ValueError(f"asked about {len(chunk)} versions, got {len(res)} answers")
+            return res
+        except Exception:
+            if i + 1 == tries:
+                raise
+            time.sleep(1.5 * (i + 1))
+    return []
+
+
+def osv_malicious(items: list[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
+    """Known-malicious versions from OSV (MAL- ids), one batch request per 1000."""
+    out: dict[tuple[str, str], list[str]] = {}
+    for i in range(0, len(items), 1000):
+        chunk = items[i:i + 1000]
+        for (n, v), r in zip(chunk, _osv_batch(chunk)):
             mal = [x["id"] for x in r.get("vulns") or [] if x["id"].startswith("MAL-")]
             if mal:
                 out[(n, v)] = mal
@@ -82,7 +114,15 @@ def unpublished(name: str, version: str) -> dict:
 
 def check_one(name: str, version: str, against: str | None = None) -> dict:
     try:
-        pack = source.packument(name)
+        try:
+            pack = source.packument(name)
+            if version not in (pack.get("versions") or {}):
+                pack = source.packument(name, max_age=0)  # published after we cached the record?
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            return {"name": name, "new": version, "not_found": True,
+                    "skipped": "not on the registry (a private package, or removed completely)"}
         if version not in (pack.get("versions") or {}):
             if version in (pack.get("time") or {}):
                 return unpublished(name, version)
@@ -92,16 +132,22 @@ def check_one(name: str, version: str, against: str | None = None) -> dict:
             return {"name": name, "new": version, "skipped": "first release, nothing to compare with"}
         old = source.from_registry(name, base, pack)
         new = source.from_registry(name, version, pack)
-        return rules.evaluate(delta.compute(old, new, pack), dep_lookup).as_dict()
+        return evaluate(delta.compute(old, new, pack))
     except Exception as e:
         return {"name": name, "new": version, "error": f"{type(e).__name__}: {e}"}
 
 
-def run_many(items: list[tuple[str, str, str | None]], workers: int, use_osv: bool = True) -> list[dict]:
+def run_many(items: list[tuple[str, str, str | None]], workers: int, use_osv: bool = True) -> tuple[list[dict], list[str]]:
+    """Check every item. Returns the results, and problems that affect all of them."""
+    problems = []
     with cf.ThreadPoolExecutor(workers) as ex:
         results = list(ex.map(lambda it: check_one(*it), items))
     if use_osv:
-        known = osv_malicious([(n, v) for n, v, _ in items])
+        known = {}
+        try:
+            known = osv_malicious([(n, v) for n, v, _ in items])
+        except Exception as e:
+            problems.append(f"OSV lookup failed, so known malware was not checked: {type(e).__name__}: {e}")
         for r in results:
             ids = known.get((r["name"], r["new"]))
             if ids:
@@ -111,24 +157,51 @@ def run_many(items: list[tuple[str, str, str | None]], workers: int, use_osv: bo
                 r["score"] = max(r.get("score") or 0, rules.BLOCK_AT)
                 r.pop("error", None)
                 r.pop("skipped", None)
+                r.pop("not_found", None)
                 r.setdefault("old", None)
-    return results
+    return results, problems
 
 
 def check_local(path: str, against: str | None) -> dict:
     """Compare a package you are about to publish with its last published release."""
     import os
-    new = source.from_dir(path) if os.path.isdir(path) else source.from_tgz_file(path)
+    try:
+        new = source.from_dir(path) if os.path.isdir(path) else source.from_tgz_file(path)
+    except Exception as e:
+        return {"name": path, "new": "?", "error": f"cannot read the package: {type(e).__name__}: {e}"}
+    if not new.manifest.get("name"):
+        return {"name": path, "new": "?", "error": "no package.json with a name in it"}
+    try:
+        return _compare_local(new, against)
+    except Exception as e:
+        return {"name": new.name, "new": new.version, "error": f"{type(e).__name__}: {e}"}
+
+
+def _compare_local(new: source.Package, against: str | None) -> dict:
     try:
         pack = source.packument(new.name, max_age=0)
-    except Exception:
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
         return {"name": new.name, "new": new.version, "skipped": "not on the registry yet"}
     base = against or (pack.get("dist-tags") or {}).get("latest")
     if not base:
         return {"name": new.name, "new": new.version, "skipped": "no published release to compare with"}
     old = source.from_registry(new.name, base, pack)
     new.meta = {"maintainers": pack.get("maintainers") or []}
-    return rules.evaluate(delta.compute(old, new, pack), dep_lookup).as_dict()
+    return evaluate(delta.compute(old, new, pack))
+
+
+def unchecked(results: list[dict]) -> list[dict]:
+    return [r for r in results if "error" in r or "incomplete" in r]
+
+
+def exit_code(results: list[dict], problems: list[str], allow_errors: bool) -> int:
+    if any(r.get("blocked") for r in results):
+        return 1
+    if (problems or unchecked(results)) and not allow_errors:
+        return 2
+    return 0
 
 
 def show(results: list[dict], verbose: bool) -> None:
@@ -138,10 +211,10 @@ def show(results: list[dict], verbose: bool) -> None:
             print(f"  ?  {r['name']}@{r['new']}: {r['error']}")
             continue
         if "skipped" in r:
-            if verbose:
+            if verbose or r.get("not_found"):
                 print(f"  -  {r['name']}@{r['new']}: {r['skipped']}")
             continue
-        if not r["findings"] and not verbose:
+        if not r["findings"] and not r.get("incomplete") and not verbose:
             continue
         mark = "BLOCK" if r["blocked"] else ("warn " if r["findings"] else "ok   ")
         span = f"{r['old']} -> {r['new']}" if r.get("old") else r["new"]
@@ -151,8 +224,12 @@ def show(results: list[dict], verbose: bool) -> None:
             print(f"        {SEV_MARK[f['severity']]} {f['rule']}: {f['message']}{loc}")
             if f.get("evidence"):
                 print(f"             {f['evidence']}")
+        if r.get("incomplete"):
+            print(f"        ?    {r['incomplete']}")
     ok = sum(1 for r in results if "findings" in r)
-    print(f"\n{len(results)} versions checked ({ok} compared), {len(blocked)} blocked.")
+    failed = len(unchecked(results))
+    print(f"\n{len(results)} versions checked ({ok} compared), {len(blocked)} blocked"
+          + (f", {failed} could not be checked." if failed else "."))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -172,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     lo.add_argument("--against", help="compare with this version instead of the latest release")
     for p in (c, d, a, lo):
         p.add_argument("--no-osv", action="store_true", help="skip the OSV known-malware lookup")
+        p.add_argument("--allow-errors", action="store_true", help="exit 0 even when some checks could not be completed")
         p.add_argument("--json", action="store_true", help="print JSON")
         p.add_argument("-v", "--verbose", action="store_true")
         p.add_argument("-j", "--jobs", type=int, default=8)
@@ -180,22 +258,38 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "local":
         results = [check_local(args.path, args.against)]
         print(json.dumps(results, indent=2)) if args.json else show(results, True)
-        return 1 if results[0].get("blocked") else 0
-    if args.cmd == "check":
-        items = [(args.name, args.version, args.against)]
-    elif args.cmd == "diff":
-        items = [(n, v, None) for n, v, _ in lockfile.changes(lockfile.read(args.old), lockfile.read(args.new))]
-    else:
-        items = [(n, v, None) for n, v in sorted(lockfile.read(args.lock))]
+        return exit_code(results, [], args.allow_errors)
+    outside: set[str] = set()
+    try:
+        if args.cmd == "check":
+            items = [(args.name, args.version, args.against)]
+        elif args.cmd == "diff":
+            old, new = lockfile.parse(args.old, allow_empty=True), lockfile.parse(args.new)
+            items = [(n, v, None) for n, v, _ in lockfile.changes(old.packages, new.packages)]
+            outside = new.outside - old.outside
+        else:
+            lock = lockfile.parse(args.lock)
+            items = [(n, v, None) for n, v in sorted(lock.packages)]
+            outside = lock.outside
+    except lockfile.LockfileError as e:
+        print(f"pkgdelta: {e}", file=sys.stderr)
+        return 2
+    if outside:
+        print("note: not from the registry, so not checked: " + ", ".join(rules.redact(x) for x in sorted(outside)), file=sys.stderr)
     if not items:
-        print("nothing to check")
+        print("[]" if args.json else "nothing to check")
         return 0
-    results = run_many(items, args.jobs, use_osv=not args.no_osv)
+    results, problems = run_many(items, args.jobs, use_osv=not args.no_osv)
     if args.json:
         print(json.dumps(results, indent=2))
     else:
         show(results, args.verbose)
-    return 1 if any(r.get("blocked") for r in results) else 0
+    for p in problems:
+        print(f"pkgdelta: {p}", file=sys.stderr)
+    code = exit_code(results, problems, args.allow_errors)
+    if code == 2:
+        print("pkgdelta: the check is incomplete, so this is not a pass (--allow-errors to ignore)", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

