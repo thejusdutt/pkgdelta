@@ -11,13 +11,17 @@ completed (unreadable lockfile, registry or OSV unreachable) or wrong usage.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import datetime as dt
+import hashlib
 import json
 import sys
 import time
 import urllib.error
 import urllib.request
+
+from dataclasses import dataclass
 
 from . import delta, lockfile, rules, semver, source
 
@@ -112,7 +116,47 @@ def unpublished(name: str, version: str) -> dict:
                                      "Treat any machine that installed it as compromised."}]}
 
 
-def check_one(name: str, version: str, against: str | None = None) -> dict:
+HASHES = ("sha512", "sha384", "sha256", "sha1")
+
+
+def check_pins(name: str, version: str, pack: dict, pins) -> tuple[dict | None, str | None]:
+    """Compare what the lockfile pins with npm's tarball, the one the rules read.
+
+    Returns (finding, reason it can't be verified). Every hash has to match: npm
+    installs a tarball that matches any one of them, so a good hash next to a
+    bad one proves nothing."""
+    if not pins:
+        return None, None
+    url = ((pack.get("versions") or {}).get(version, {}).get("dist") or {}).get("tarball")
+
+    def digests(data: bytes) -> dict[str, str]:
+        return {a: base64.b64encode(hashlib.new(a, data).digest()).decode() for a in HASHES}
+
+    have, unsure = None, None
+    for pin in sorted(pins, key=lambda p: (sorted(p.hashes), p.url or "")):
+        known = [h.split("?")[0] for h in sorted(pin.hashes) if h.split("-")[0] in HASHES]
+        if len(known) < len(pin.hashes) or not known:
+            if pin.url is None or not source.is_registry_url(pin.url, name, version):
+                unsure = "the lockfile has no usable checksum for it" + (f" and downloads it from {rules.redact(pin.url)}" if pin.url else "")
+        for h in known:
+            alg, _, want = h.partition("-")
+            have = have or digests(source.tarball_bytes(name, version, url))
+            if have[alg].rstrip("=") == want.rstrip("="):
+                continue
+            # rule out a damaged copy in our own cache before accusing anyone
+            have = digests(source.tarball_bytes(name, version, url, fresh=True))
+            if have[alg].rstrip("=") == want.rstrip("="):
+                continue
+            return rules.Finding(
+                "lockfile-mismatch", "high",
+                "the lockfile's checksum is not that of the version on npm, so installing it gives different code",
+                None, f"lockfile: {h[:30]}… npm: {alg}-{have[alg][:23]}…" + (f" from {pin.url}" if pin.url else "")).as_dict(), None
+    return None, unsure
+
+
+def check_one(name: str, version: str, against: str | None = None, pins=(), pins_only: bool = False) -> dict:
+    """Check one version. pins_only: skip the comparison with the previous
+    release, for a version that was already in the lockfile."""
     try:
         try:
             pack = source.packument(name)
@@ -127,38 +171,60 @@ def check_one(name: str, version: str, against: str | None = None) -> dict:
             if version in (pack.get("time") or {}):
                 return unpublished(name, version)
             return {"name": name, "new": version, "error": "version not found on the registry"}
-        base = against or predecessor(pack, version)
-        if not base:
-            return {"name": name, "new": version, "skipped": "first release, nothing to compare with"}
-        old = source.from_registry(name, base, pack)
-        new = source.from_registry(name, version, pack)
-        return evaluate(delta.compute(old, new, pack))
+        finding, unsure = check_pins(name, version, pack, pins)
+        base = None if pins_only else against or predecessor(pack, version)
+        if base:
+            old = source.from_registry(name, base, pack)
+            new = source.from_registry(name, version, pack)
+            r = evaluate(delta.compute(old, new, pack))
+        elif pins_only:
+            r = {"name": name, "old": None, "new": version, "score": 0, "blocked": False, "findings": []}
+        else:
+            r = {"name": name, "new": version, "skipped": "first release, nothing to compare with"}
+        if finding:
+            add_blocking(r, finding)
+        if unsure:
+            r["incomplete"] = "; ".join(filter(None, [unsure, r.get("incomplete")]))
+        return r
     except Exception as e:
         return {"name": name, "new": version, "error": f"{type(e).__name__}: {e}"}
 
 
-def run_many(items: list[tuple[str, str, str | None]], workers: int, use_osv: bool = True) -> tuple[list[dict], list[str]]:
+def add_blocking(r: dict, finding: dict) -> None:
+    """Put a finding that blocks by itself at the top of a result."""
+    r.setdefault("old", None)
+    r.setdefault("findings", []).insert(0, finding)
+    r["score"] = (r.get("score") or 0) + rules.SCORE[finding["severity"]]
+    r["blocked"] = True
+    for k in ("error", "skipped", "not_found"):
+        r.pop(k, None)
+
+
+@dataclass(frozen=True)
+class Item:
+    name: str
+    version: str
+    against: str | None = None
+    pins: frozenset = frozenset()
+    pins_only: bool = False
+
+
+def run_many(items: list[Item], workers: int, use_osv: bool = True) -> tuple[list[dict], list[str]]:
     """Check every item. Returns the results, and problems that affect all of them."""
     problems = []
     with cf.ThreadPoolExecutor(workers) as ex:
-        results = list(ex.map(lambda it: check_one(*it), items))
+        results = list(ex.map(lambda i: check_one(i.name, i.version, i.against, i.pins, i.pins_only), items))
     if use_osv:
         known = {}
         try:
-            known = osv_malicious([(n, v) for n, v, _ in items])
+            known = osv_malicious([(i.name, i.version) for i in items])
         except Exception as e:
             problems.append(f"OSV lookup failed, so known malware was not checked: {type(e).__name__}: {e}")
         for r in results:
             ids = known.get((r["name"], r["new"]))
             if ids:
-                r.setdefault("findings", []).insert(0, {"rule": "known-malicious", "severity": "high",
-                                                        "message": "listed as malicious in OSV: " + ", ".join(ids)})
-                r["blocked"] = True
-                r["score"] = max(r.get("score") or 0, rules.BLOCK_AT)
-                r.pop("error", None)
-                r.pop("skipped", None)
-                r.pop("not_found", None)
-                r.setdefault("old", None)
+                add_blocking(r, {"rule": "known-malicious", "severity": "high",
+                                 "message": "listed as malicious in OSV: " + ", ".join(ids)})
     return results, problems
 
 
@@ -213,10 +279,12 @@ def show(results: list[dict], verbose: bool) -> None:
         if "skipped" in r:
             if verbose or r.get("not_found"):
                 print(f"  -  {r['name']}@{r['new']}: {r['skipped']}")
+            if r.get("incomplete"):
+                print(f"  ?  {r['name']}@{r['new']}: {r['incomplete']}")
             continue
         if not r["findings"] and not r.get("incomplete") and not verbose:
             continue
-        mark = "BLOCK" if r["blocked"] else ("warn " if r["findings"] else "ok   ")
+        mark = "BLOCK" if r["blocked"] else ("warn " if r["findings"] else "?    " if r.get("incomplete") else "ok   ")
         span = f"{r['old']} -> {r['new']}" if r.get("old") else r["new"]
         print(f"{mark} {r['name']} {span}  (score {r['score']})")
         for f in r["findings"]:
@@ -262,14 +330,15 @@ def main(argv: list[str] | None = None) -> int:
     outside: set[str] = set()
     try:
         if args.cmd == "check":
-            items = [(args.name, args.version, args.against)]
+            items = [Item(args.name, args.version, args.against)]
         elif args.cmd == "diff":
             old, new = lockfile.parse(args.old, allow_empty=True), lockfile.parse(args.new)
-            items = [(n, v, None) for n, v, _ in lockfile.changes(old.packages, new.packages)]
+            items = [Item(n, v, pins=frozenset(new.pins.get((n, v), ()))) for n, v, _ in lockfile.changes(old.packages, new.packages)]
+            items += [Item(*k, pins=frozenset(new.pins.get(k, ())), pins_only=True) for k in lockfile.repinned(old, new)]
             outside = new.outside - old.outside
         else:
             lock = lockfile.parse(args.lock)
-            items = [(n, v, None) for n, v in sorted(lock.packages)]
+            items = [Item(*k, pins=frozenset(lock.pins.get(k, ()))) for k in sorted(lock.packages)]
             outside = lock.outside
     except lockfile.LockfileError as e:
         print(f"pkgdelta: {e}", file=sys.stderr)

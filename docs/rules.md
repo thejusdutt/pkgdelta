@@ -19,6 +19,16 @@ Each rule compares the new version with the old one. Scores: high 3, medium 2, l
 | `provenance-dropped` | medium | the old release had build provenance, the new one doesn't |
 | `new-publisher` | low | published by an account that never published this package before |
 
+Three more findings don't come from comparing releases, and each blocks by itself:
+
+| Finding | Fires when |
+|---|---|
+| `lockfile-mismatch` | a checksum in the lockfile isn't that of the tarball npm serves for that version, so installing from the lockfile gives different code from what was checked. Every listed checksum has to match, because npm accepts any one of them |
+| `known-malicious` | OSV lists the version as malware |
+| `unpublished` | the version was removed from the registry |
+
+`lockfile-mismatch` can also mean that you host your own build of a public package under the same name and version. pkgdelta checked npm's copy, not yours.
+
 ## Why a new publisher is only "low"
 
 Teams change and projects move to [trusted publishing](https://docs.npmjs.com/trusted-publishers) all the time. In the benign set, 4.6% of normal updates had a first-time publisher. On its own that proves nothing, so it can add weight to other findings but never block by itself.

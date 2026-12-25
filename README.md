@@ -94,20 +94,22 @@ pkgdelta local ./my-pkg-1.2.3.tgz           # before you publish: compare with y
 |---|---|
 | 0 | Nothing blocked |
 | 1 | At least one version is blocked |
-| 2 | The check is incomplete: the lockfile can't be read, or the registry or OSV can't be reached. `--allow-errors` turns this into 0 |
+| 2 | The check is incomplete: the lockfile can't be read, the registry or OSV can't be reached, or a package has no checksum to verify it by. `--allow-errors` turns this into 0 |
 
-Packages that aren't on the registry (private ones) are listed but don't fail the check. Git and URL dependencies in the lockfile aren't checked; they are named on stderr.
+Packages that aren't on the registry (private ones) are listed but don't fail the check. Git and URL dependencies that your project or a package asks for aren't checked; they are named on stderr.
+
+`diff` and `audit` also compare each checksum in the lockfile with the tarball npm serves. If someone edits a lockfile so that `ms@2.1.3` installs from somewhere else, the version number stays the same but the checksum doesn't, and pkgdelta blocks it. A strange download URL with no checksum is exit code 2. Yarn Berry lockfiles have no checksum that can be compared with npm's, so this doesn't cover them.
 
 **In CI (GitHub Actions)**
 
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: thejusdutt/pkgdelta@v0.1.0
+- uses: thejusdutt/pkgdelta@v0.2.0
   with:
     lockfile: package-lock.json   # or pnpm-lock.yaml / yarn.lock
     # mode: audit                 # check every locked version, not only the changed ones
-    # allow-errors: true          # pass when the registry or OSV can't be reached (after v0.1.0)
+    # allow-errors: true          # pass when the registry or OSV can't be reached
 ```
 
 On a pull request or push it checks only the versions the lockfile change brings in. This repo's own CI runs the action against a lockfile that pins `chalk@5.6.1` and checks that the build fails.

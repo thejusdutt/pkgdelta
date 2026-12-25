@@ -1,4 +1,7 @@
 """Exit codes: a check that could not be completed must not look like a pass."""
+import base64
+import gzip
+import hashlib
 import io
 import json
 import tarfile
@@ -6,12 +9,12 @@ import urllib.error
 
 import pytest
 
-from pkgdelta import cli, source
+from pkgdelta import cli, lockfile, source
 
 
 def tgz(files):
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as tf:
         for name, data in files.items():
             info = tarfile.TarInfo("package/" + name)
             info.size = len(data)
@@ -136,6 +139,7 @@ def test_new_git_dependency_is_mentioned_once(reg, tmp_path, capsys):
     old = npm_lock(tmp_path, "old.json", demo="1.0.1")
     new = tmp_path / "new.json"
     new.write_text(json.dumps({"lockfileVersion": 3, "packages": {
+        "": {"dependencies": {"fork": "git+https://github.com/x/fork.git"}},
         "node_modules/demo": {"version": "1.0.1"},
         "node_modules/fork": {"version": "1.0.0", "resolved": "git+https://tok:en@github.com/x/fork.git#abc"}}}))
     cli.main(["diff", old, str(new)])
@@ -163,3 +167,78 @@ def test_local(reg, tmp_path):
 def test_local_first_release_passes(reg, tmp_path):
     (tmp_path / "package.json").write_text('{"name": "brand-new", "version": "1.0.0"}')
     assert cli.main(["local", str(tmp_path)]) == 0
+
+
+def sri(data, alg="sha512"):
+    return f"{alg}-" + base64.b64encode(hashlib.new(alg, data).digest()).decode()
+
+
+NPM_URL = "https://registry.npmjs.org/demo/-/demo-1.0.1.tgz"
+EVIL = "https://evil.example/demo-1.0.1.tgz"
+
+
+def pinned(tmp_path, *metas, name="p.json"):
+    p = tmp_path / name
+    pkgs = {f"node_modules/{'x/node_modules/' * i}demo": {"version": "1.0.1", **m} for i, m in enumerate(metas)}
+    p.write_text(json.dumps({"lockfileVersion": 3, "packages": pkgs}))
+    return str(p)
+
+
+@pytest.fixture
+def ball(reg):
+    return source._get(NPM_URL)
+
+
+def test_matching_checksums_pass(ball, tmp_path):
+    for meta in ({"integrity": sri(ball), "resolved": NPM_URL}, {"integrity": sri(ball, "sha1")},
+                 {"integrity": sri(ball), "resolved": "https://mirror.corp/demo.tgz"},  # a mirror of the same file
+                 {"integrity": sri(ball) + " " + sri(ball, "sha1")}, {"resolved": NPM_URL}):
+        assert cli.main(["audit", pinned(tmp_path, meta)]) == 0, meta
+
+
+def test_changed_checksum_blocks(ball, tmp_path, capsys):
+    good, bad = sri(ball), sri(b"evil")
+    for metas in ([{"integrity": bad, "resolved": EVIL}],
+                  [{"integrity": bad, "resolved": NPM_URL}],
+                  [{"integrity": f"{good} {bad}", "resolved": EVIL}],  # npm accepts either hash
+                  [{"integrity": good}, {"integrity": bad, "resolved": EVIL}]):  # only one copy in the tree
+        assert cli.main(["audit", pinned(tmp_path, *metas)]) == 1, metas
+        assert "lockfile-mismatch" in capsys.readouterr().out
+
+
+def test_no_checksum_and_a_strange_url_is_not_a_pass(ball, tmp_path, capsys):
+    for url in (EVIL, "https://evil.example/x", "git+https://github.com/evil/demo.git#abc",
+                "https://registry.npmjs.org/other/-/other-1.0.1.tgz", "https://registry.npmjs.org@evil.example/demo/-/demo-1.0.1.tgz"):
+        assert cli.main(["audit", pinned(tmp_path, {"resolved": url})]) == 2, url
+        assert "no usable checksum" in capsys.readouterr().out
+    assert cli.main(["audit", pinned(tmp_path, {"resolved": EVIL, "integrity": "md5-AAAA"})]) == 2
+
+
+def test_diff_sees_a_changed_pin_on_the_same_version(ball, tmp_path):
+    old = pinned(tmp_path, {"integrity": sri(ball), "resolved": NPM_URL}, name="old.json")
+    assert cli.main(["diff", old, pinned(tmp_path, {"integrity": sri(b"evil"), "resolved": EVIL})]) == 1
+    assert cli.main(["diff", old, pinned(tmp_path, {"resolved": EVIL})]) == 2
+    assert cli.main(["diff", old, pinned(tmp_path, {"integrity": sri(ball), "resolved": "https://mirror.corp/demo.tgz"})]) == 0
+
+
+def test_repin_does_not_compare_releases_again(ball, reg, tmp_path):
+    # 1.0.1 was already there; a lockfile upgrade from sha1 to sha512 is not the moment to judge it
+    old = pinned(tmp_path, {"integrity": sri(ball, "sha1")}, name="old.json")
+    del reg.packages["demo"]["1.0.0"]
+    r = cli.check_one("demo", "1.0.1", pins=lockfile.parse(pinned(tmp_path, {"integrity": sri(ball)})).pins["demo", "1.0.1"], pins_only=True)
+    assert r["findings"] == [] and "skipped" not in r
+    assert cli.main(["diff", old, pinned(tmp_path, {"integrity": sri(ball)})]) == 0
+
+
+def test_first_release_is_still_checked_against_the_pin(reg, tmp_path):
+    p = tmp_path / "l.json"
+    p.write_text(json.dumps({"lockfileVersion": 3, "packages": {"node_modules/demo": {"version": "1.0.0", "integrity": sri(b"evil")}}}))
+    assert cli.main(["audit", str(p)]) == 1
+
+
+def test_damaged_cache_is_not_blamed_on_the_lockfile(ball, tmp_path):
+    lock = pinned(tmp_path, {"integrity": sri(ball)})
+    assert cli.main(["audit", lock]) == 0
+    cached = source.CACHE / "tarballs" / "demo" / "1.0.1.tgz"
+    cached.write_bytes(b"damaged")
+    assert cli.main(["audit", lock]) == 0
