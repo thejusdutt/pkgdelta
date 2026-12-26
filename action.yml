@@ -19,12 +19,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: "3.12"
     - name: Install pkgdelta
       shell: bash
-      run: pip install --quiet "${{ github.action_path }}"
+      run: pip install --quiet "$GITHUB_ACTION_PATH"
     - name: Check lockfile
       shell: bash
       env:
@@ -40,6 +40,7 @@ runs:
           pkgdelta audit "${FLAGS[@]}" "$LOCK"
           exit $?
         fi
+        case "$BASE" in -*) echo "base-ref can't start with '-'"; exit 2;; esac
         # The first push of a branch has an all-zero "before": compare with the
         # default branch. The first push of the default branch checks everything.
         if [[ "$BASE" =~ ^0+$ && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
