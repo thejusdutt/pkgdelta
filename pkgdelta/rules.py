@@ -27,7 +27,7 @@ BINARY_EXT = (".node", ".dll", ".exe", ".so", ".dylib", ".bin", ".elf")
 # Output ends up in CI logs, so secrets are masked before they are stored.
 SECRET_RX = re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|npm_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}"
                        r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-(?:ant-)?[A-Za-z0-9_-]{32,}")
-URL_CRED_RX = re.compile(r"(?<=://)[^/\s:@'\"`]+:?[^/\s@'\"`]*@")
+URL_CRED_RX = re.compile(r"(?<=://)[^/\s@'\"`]+@")
 
 
 def redact(s: str | None) -> str | None:
@@ -175,7 +175,9 @@ def cap_set(files: dict[str, bytes], only: list[str] | None = None) -> dict[str,
 
 # ---------------------------------------------------------------- network endpoints
 
-URL_RX = re.compile(r"""['"`](?:https?|wss?)://([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?::\d+)?[^'"`\s]*['"`]""")
+# (?=(...))\1 matches the host once, without backtracking into it: a long host-like
+# string would otherwise take minutes.
+URL_RX = re.compile(r"""['"`](?:https?|wss?)://(?=([a-zA-Z0-9.-]+\.[a-zA-Z]{2,}))\1(?::\d+)?[^'"`\s]*['"`]""")
 NET_CALL = re.compile(r"""\bfetch\s*\(|\baxios\b|https?\.(?:request|get)\s*\(|XMLHttpRequest|new\s+WebSocket\s*\(|navigator\.sendBeacon|\.post\s*\(|got\s*\(|request\s*\(|net\.connect|dns\.resolve""")
 # Hosts that show up in legitimate code constantly. Being on this list does not
 # make a host trusted, it only means a new reference to it is not interesting.
@@ -446,14 +448,21 @@ def _maintainers(meta_or_pack: dict) -> set[str]:
     return out
 
 
+def _dep_pairs(d: Delta):
+    """(old, new) dependencies, from package.json and from the registry record.
+    npm resolves from the record, and a publisher can make the two disagree."""
+    yield deps(d.old.manifest), deps(d.new.manifest)
+    if d.old.meta and d.new.meta:
+        yield deps(d.old.meta), deps(d.new.meta)
+
+
 def rule_new_deps(d: Delta, r: Report, lookup=None) -> None:
     """A new runtime dependency that is days old and owned by someone else.
 
     Maintainers split code into new packages all the time; that is fine when the
     same people own both. The axios attack added plain-crypto-js, published a day
     earlier by an account unrelated to axios."""
-    old, new = deps(d.old.manifest), deps(d.new.manifest)
-    fresh = [n for n in new if n not in old]
+    fresh = list(dict.fromkeys(n for old, new in _dep_pairs(d) for n in new if n not in old))
     if not fresh or lookup is None:
         return
     ours = _maintainers(d.new.meta or {}) | _maintainers(d.old.meta or {})
@@ -488,13 +497,13 @@ def rule_nonregistry_deps(d: Delta, r: Report) -> None:
     never has to be in the published tarball. The May 2026 TanStack/antv/
     opensearch wave used exactly this: an orphan commit in the real upstream
     repo, referenced as `github:org/repo#<sha>` in optionalDependencies."""
-    old = deps(d.old.manifest)
-    for name, spec in deps(d.new.manifest).items():
-        if NON_REGISTRY.match(spec.strip()) and old.get(name) != spec:
-            r.findings.append(Finding("non-registry-dependency", "high",
-                                      f"new dependency {name} installs from outside the registry: {_clip(spec, 90)}",
-                                      "package.json"))
-            return
+    for old, new in _dep_pairs(d):
+        for name, spec in new.items():
+            if NON_REGISTRY.match(spec.strip()) and old.get(name) != spec:
+                r.findings.append(Finding("non-registry-dependency", "high",
+                                          f"new dependency {name} installs from outside the registry: {_clip(spec, 90)}",
+                                          "package.json"))
+                return
 
 
 def rule_new_publisher(d: Delta, r: Report) -> None:

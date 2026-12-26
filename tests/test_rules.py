@@ -200,3 +200,11 @@ def test_tunnel_hosts_are_exfil_services():
     # the service's own site, e.g. a docs link, is not a tunnel
     rep = run(pkg("1.0.0"), pkg("1.0.1", {"lib.js": b"// see https://ngrok.io"}))
     assert not rep.findings
+
+
+def test_git_dependency_only_in_the_registry_record():
+    # npm resolves from the record, so package.json in the tarball can hide it
+    rep = run(pkg("1.0.0", meta={"dependencies": {"a": "^1"}}),
+              pkg("1.0.1", meta={"dependencies": {"a": "^1", "b": "github:x/y#abc"}}))
+    assert rep.blocked and rule_names(rep) == {"non-registry-dependency"}
+    assert not run(pkg("1.0.0"), pkg("1.0.1", meta={"dependencies": {"a": "^1"}})).findings
