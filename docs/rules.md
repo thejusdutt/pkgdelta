@@ -8,7 +8,7 @@ Each rule compares the new version with the old one. Scores: high 3, medium 2, l
 |---|---|---|
 | `install-hook` | high | a `preinstall` / `install` / `postinstall` script appears or changes, especially one that runs a new file |
 | `implicit-install` | high | `binding.gyp` appears (npm then runs `node-gyp` at install time with no script at all; the June 2026 Miasma wave) |
-| `non-registry-dependency` | high | a new dependency installs from git or a URL (npm runs a git dependency's `prepare`; in May 2026 the TanStack, antv and OpenSearch releases pointed at attacker commits reachable through the real project's GitHub URL) |
+| `non-registry-dependency` | high | a new dependency installs from git or a URL (in `package.json` or in the registry record, which is what npm resolves from; npm runs a git dependency's `prepare`; in May 2026 the TanStack, antv and OpenSearch releases pointed at attacker commits reachable through the real project's GitHub URL) |
 | `new-capability:*` | low–high | code starts doing something no file in the old version did: download-and-run, token tools (`gh auth token`, cloud metadata IPs), exfil services, persistence (`.claude/settings.json`, `folderOpen` tasks), credential paths, secret env vars, env dumps, wallet hooks, `child_process`, `eval`. Also looks inside base64 string literals. |
 | `new-endpoint` | medium / high | code sends a request to a host the old version never mentioned; high when secret material (`seed`, `privateKey`, `process.env`, …) is next to the request or passed to the function that makes it |
 | `obfuscation` | high | `_0x`-style obfuscation appears in a package that had none |
@@ -19,12 +19,13 @@ Each rule compares the new version with the old one. Scores: high 3, medium 2, l
 | `provenance-dropped` | medium | the old release had build provenance, the new one doesn't |
 | `new-publisher` | low | published by an account that never published this package before |
 
-Three more findings don't come from comparing releases, and each blocks by itself:
+Four more findings don't come from comparing releases, and each blocks by itself:
 
 | Finding | Fires when |
 |---|---|
 | `lockfile-mismatch` | a checksum in the lockfile isn't that of the tarball npm serves for that version, so installing from the lockfile gives different code from what was checked. Every listed checksum has to match, because npm accepts any one of them |
 | `known-malicious` | OSV lists the version as malware |
+| `ambiguous-package` | npm could install something else than what the rules read: the tarball holds two different copies of a file, or its `package.json` is missing or unreadable |
 | `unpublished` | the version was removed from the registry |
 
 `lockfile-mismatch` can also mean that you host your own build of a public package under the same name and version. pkgdelta checked npm's copy, not yours.

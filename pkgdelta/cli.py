@@ -16,6 +16,7 @@ import concurrent.futures as cf
 import datetime as dt
 import hashlib
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -175,8 +176,11 @@ def check_one(name: str, version: str, against: str | None = None, pins=(), pins
         base = None if pins_only else against or predecessor(pack, version)
         if base:
             old = source.from_registry(name, base, pack)
-            new = source.from_registry(name, version, pack)
-            r = evaluate(delta.compute(old, new, pack))
+            try:
+                r = evaluate(delta.compute(old, source.from_registry(name, version, pack), pack))
+            except source.Ambiguous as e:
+                r = {"name": name, "old": base, "new": version}
+                add_blocking(r, rules.Finding("ambiguous-package", "high", f"npm may install something else than what can be checked: {e}").as_dict())
         elif pins_only:
             r = {"name": name, "old": None, "new": version, "score": 0, "blocked": False, "findings": []}
         else:
@@ -270,30 +274,41 @@ def exit_code(results: list[dict], problems: list[str], allow_errors: bool) -> i
     return 0
 
 
+# Control characters, and the ones that reorder text on screen
+_UNPRINTABLE = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+
+
+def plain(s) -> str:
+    """Text from a package or lockfile, made safe to print: no terminal escapes,
+    no line breaks, and nothing GitHub Actions would run as a log command."""
+    s = _UNPRINTABLE.sub("\ufffd", str(s)).replace("##[", "# #[")
+    return re.sub(r"^\s*::", ": :", s)
+
+
 def show(results: list[dict], verbose: bool) -> None:
     blocked = [r for r in results if r.get("blocked")]
     for r in results:
         if "error" in r:
-            print(f"  ?  {r['name']}@{r['new']}: {r['error']}")
+            print(plain(f"  ?  {r['name']}@{r['new']}: {r['error']}"))
             continue
         if "skipped" in r:
             if verbose or r.get("not_found"):
-                print(f"  -  {r['name']}@{r['new']}: {r['skipped']}")
+                print(plain(f"  -  {r['name']}@{r['new']}: {r['skipped']}"))
             if r.get("incomplete"):
-                print(f"  ?  {r['name']}@{r['new']}: {r['incomplete']}")
+                print(plain(f"  ?  {r['name']}@{r['new']}: {r['incomplete']}"))
             continue
         if not r["findings"] and not r.get("incomplete") and not verbose:
             continue
         mark = "BLOCK" if r["blocked"] else ("warn " if r["findings"] else "?    " if r.get("incomplete") else "ok   ")
         span = f"{r['old']} -> {r['new']}" if r.get("old") else r["new"]
-        print(f"{mark} {r['name']} {span}  (score {r['score']})")
+        print(plain(f"{mark} {r['name']} {span}  (score {r['score']})"))
         for f in r["findings"]:
             loc = f" [{f['file']}]" if f.get("file") else ""
-            print(f"        {SEV_MARK[f['severity']]} {f['rule']}: {f['message']}{loc}")
+            print(plain(f"        {SEV_MARK[f['severity']]} {f['rule']}: {f['message']}{loc}"))
             if f.get("evidence"):
-                print(f"             {f['evidence']}")
+                print("             " + plain(f["evidence"]))
         if r.get("incomplete"):
-            print(f"        ?    {r['incomplete']}")
+            print(plain(f"        ?    {r['incomplete']}"))
     ok = sum(1 for r in results if "findings" in r)
     failed = len(unchecked(results))
     print(f"\n{len(results)} versions checked ({ok} compared), {len(blocked)} blocked"
@@ -341,10 +356,10 @@ def main(argv: list[str] | None = None) -> int:
             items = [Item(*k, pins=frozenset(lock.pins.get(k, ()))) for k in sorted(lock.packages)]
             outside = lock.outside
     except lockfile.LockfileError as e:
-        print(f"pkgdelta: {e}", file=sys.stderr)
+        print(plain(f"pkgdelta: {e}"), file=sys.stderr)
         return 2
     if outside:
-        print("note: not from the registry, so not checked: " + ", ".join(rules.redact(x) for x in sorted(outside)), file=sys.stderr)
+        print(plain("note: not from the registry, so not checked: " + ", ".join(rules.redact(x) for x in sorted(outside))), file=sys.stderr)
     if not items:
         print("[]" if args.json else "nothing to check")
         return 0
@@ -354,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         show(results, args.verbose)
     for p in problems:
-        print(f"pkgdelta: {p}", file=sys.stderr)
+        print(plain(f"pkgdelta: {p}"), file=sys.stderr)
     code = exit_code(results, problems, args.allow_errors)
     if code == 2:
         print("pkgdelta: the check is incomplete, so this is not a pass (--allow-errors to ignore)", file=sys.stderr)

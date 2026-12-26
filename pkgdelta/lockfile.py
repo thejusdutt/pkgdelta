@@ -116,7 +116,7 @@ def _npm(text: str) -> Lock:
 _PNPM_KEY = re.compile(r"^/?((?:@[^/@\s]+/)?[^@\s/]+)[@/](\d[^()\s:_/]*)(?:[(_/].*)?$")
 
 
-_TRAILING_COMMA = re.compile(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])')
+_TRAILING_COMMA = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\\?\Z))|,(?=\s*[}\]])', re.S)
 
 
 def _loads_relaxed(text: str):
@@ -206,7 +206,7 @@ def _yarn(text: str) -> Lock:
             flush()
             found = None
             continue
-        m = not berry and re.match(r'^\s+"?(resolved|integrity)"?\s+"?([^"]+?)"?\s*$', line)
+        m = not berry and re.match(r'^\s+"?(resolved|integrity)"?\s+"?([^"]+)"?$', line.rstrip())
         if m and found:
             found[3 if m.group(1) == "resolved" else 2] = m.group(2)
             continue
@@ -258,7 +258,9 @@ def parse(path: str | pathlib.Path, allow_empty: bool = False) -> Lock:
         if re.search(r"^lockfileVersion:", text, re.M):
             return _pnpm(text)
         return _yarn(text)
-    except (OSError, UnicodeDecodeError, LockfileError) as e:
+    except (AttributeError, TypeError, RecursionError) as e:
+        raise LockfileError(f"cannot read {path}: unexpected layout ({type(e).__name__})") from None
+    except (OSError, ValueError) as e:
         reason = e.strerror if isinstance(e, OSError) else e
         raise LockfileError(f"cannot read {path}: {reason}") from None
 

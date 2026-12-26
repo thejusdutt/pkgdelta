@@ -5,11 +5,15 @@ cached as the original .tgz bytes only.
 """
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import io
 import json
 import os
 import pathlib
+import posixpath
+import re
 import tarfile
 import threading
 import time
@@ -24,7 +28,24 @@ CACHE = pathlib.Path(os.environ.get("PKGDELTA_CACHE", pathlib.Path.home() / ".ca
 
 # Files above this are recorded but not read. Kept high on purpose: the
 # @bitwarden/cli 2026.4.0 payload was a 10 MB file.
+# Code and package.json are always read, or padding a payload would hide it.
 MAX_FILE = 64 * 1024 * 1024
+ALWAYS_READ = (".js", ".cjs", ".mjs", ".jsx", ".json")
+
+# A tarball is hostile input: 10 MB of gzip can unpack to 10 GB. Past these
+# limits the check stops with an error, which is not a pass.
+MAX_DOWNLOAD = 512 * 1024 * 1024
+MAX_UNPACKED = 512 * 1024 * 1024
+MAX_ENTRIES = 200_000
+
+
+class TooBig(ValueError):
+    """More data than pkgdelta is willing to hold in memory."""
+
+
+class Ambiguous(ValueError):
+    """npm and this module could read the package differently, so what the rules
+    see may not be what gets installed."""
 
 
 @dataclass
@@ -38,11 +59,21 @@ class Package:
 
 
 def _get(url: str, tries: int = 4) -> bytes:
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("not an http(s) URL")  # urlopen would also read file:
     err = None
     for i in range(tries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "pkgdelta"})
-            return urllib.request.urlopen(req, timeout=120).read()
+            with urllib.request.urlopen(req, timeout=120) as res:
+                data = res.read(MAX_DOWNLOAD + 1)
+                if len(data) > MAX_DOWNLOAD:
+                    raise TooBig(f"download is over {MAX_DOWNLOAD >> 20} MB")
+                if res.length:  # read(n), unlike read(), is silent about a cut connection
+                    raise OSError("the connection closed before the download was complete")
+                return data
+        except TooBig:
+            raise
         except urllib.error.HTTPError as e:
             if 400 <= e.code < 500 and e.code not in (408, 429):
                 raise  # asking again won't change the answer
@@ -74,8 +105,15 @@ def _enc(name: str) -> str:
     return urllib.parse.quote(name, safe="@")
 
 
+def _slug(name: str) -> str:
+    """Folder or file name for a package in the cache. Names come from lockfiles."""
+    if name in ("", ".", "..") or re.search(r"[\\:\x00-\x1f]", name):
+        raise ValueError(f"not a package name: {name!r}")
+    return name.replace("/", "__")
+
+
 def packument(name: str, max_age: float = 6 * 3600, offline: bool = False) -> dict:
-    path = CACHE / "packuments" / (name.replace("/", "__") + ".json")
+    path = CACHE / "packuments" / (_slug(name) + ".json")
     if path.exists() and (offline or time.time() - path.stat().st_mtime < max_age):
         return json.loads(path.read_text(encoding="utf-8"))
     data = _get(f"{REGISTRY}/{_enc(name)}")
@@ -84,7 +122,7 @@ def packument(name: str, max_age: float = 6 * 3600, offline: bool = False) -> di
 
 
 def tarball_bytes(name: str, version: str, url: str | None = None, fresh: bool = False) -> bytes:
-    path = CACHE / "tarballs" / name.replace("/", "__") / f"{version}.tgz"
+    path = CACHE / "tarballs" / _slug(name) / f"{version}.tgz"
     if not fresh and path.exists() and path.stat().st_size:
         return path.read_bytes()
     if url is None:
@@ -109,44 +147,96 @@ def is_registry_url(url: str, name: str, version: str) -> bool:
     return urllib.parse.unquote(u.path).endswith(f"/{name}/-/{name.split('/')[-1]}-{version}.tgz")
 
 
-def _strip_root(path: str) -> str:
-    # npm tarballs put everything under one top dir, usually "package/"
-    parts = path.replace("\\", "/").split("/", 1)
-    return parts[1] if len(parts) == 2 else parts[0]
+def _path_in_package(name: str) -> str | None:
+    """Where npm puts a tarball entry: it drops the top folder, usually "package/",
+    and an entry that isn't in a folder is not installed at all."""
+    _, slash, rest = name.replace("\\", "/").partition("/")
+    return posixpath.normpath(rest).lstrip("/") if slash and rest else None
+
+
+class _Bounded:
+    """Read-only view of a gzip stream that stops a decompression bomb."""
+
+    def __init__(self, f):
+        self.f = f
+        self.tell = f.tell
+
+    def seek(self, pos):
+        if pos > MAX_UNPACKED:
+            raise TooBig(f"unpacks to more than {MAX_UNPACKED >> 20} MB")
+        return self.f.seek(pos)
+
+    def read(self, n):
+        self.seek(self.f.tell())
+        data = self.f.read(min(n, MAX_UNPACKED + 1 - self.f.tell()))
+        self.seek(self.f.tell())
+        return data
+
+
+def _wanted(path: str, size: int) -> bool:
+    return size <= MAX_FILE or path.lower().endswith(ALWAYS_READ)
 
 
 def files_from_tgz(data: bytes) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
-        for m in tf:
-            if not m.isfile():
+    # npm reads on after a lone zero block or a damaged header, where tarfile
+    # would stop and miss the rest; ignore_zeros makes it read on too
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz, \
+            tarfile.open(fileobj=_Bounded(gz), mode="r:", ignore_zeros=True) as tf:
+        for i, m in enumerate(tf):
+            if i >= MAX_ENTRIES:
+                raise TooBig(f"more than {MAX_ENTRIES} files")
+            p = _path_in_package(m.name)
+            if not m.isfile() or p is None:
                 continue
-            p = _strip_root(m.name)
-            if m.size > MAX_FILE:
-                out[p] = b""  # present but not read
-                continue
-            f = tf.extractfile(m)
-            if f is not None:
-                out[p] = f.read()
+            body = b""  # present but not read
+            if _wanted(p, m.size):
+                if m.size > MAX_UNPACKED:
+                    raise TooBig(f"{p} is over {MAX_UNPACKED >> 20} MB")
+                body = tf.extractfile(m).read()
+            # which copy wins depends on the reader and, for \ and upper case, on the OS
+            if p.lower() == "package.json":
+                p = "package.json"
+            if out.setdefault(p, body) != body:
+                raise Ambiguous(f"the tarball holds two different copies of {p}")
     return out
 
 
-def _manifest(files: dict[str, bytes]) -> dict:
+def _manifest(files: dict[str, bytes], strict: bool = False) -> dict:
     raw = files.get("package.json")
-    if not raw:
-        return {}
     try:
-        return json.loads(raw.decode("utf-8-sig", "replace"))
-    except Exception:
-        return {}
+        # numbers are never used, and int() refuses ones that npm accepts
+        man = json.loads((raw or b"").decode("utf-8-sig", "replace"), parse_int=float)
+        if isinstance(man, dict):
+            return man
+    except (ValueError, RecursionError):
+        pass
+    if strict:
+        raise Ambiguous("package.json is missing or can't be read, so its install scripts are unknown")
+    return {}
+
+
+def _matches(data: bytes, dist: dict) -> bool:
+    """Whether data has the checksum the registry lists, which npm insists on."""
+    best = max(str(dist.get("integrity") or "").split(), key=lambda h: h[:6], default="")
+    alg, _, want = best.partition("-")
+    if alg in ("sha256", "sha384", "sha512"):
+        return base64.b64encode(hashlib.new(alg, data).digest()).decode() == want.split("?")[0]
+    want = dist.get("shasum")
+    return not want or hashlib.sha1(data).hexdigest() == want
 
 
 def from_registry(name: str, version: str, pack: dict | None = None) -> Package:
     pack = pack or packument(name)
     meta = pack.get("versions", {}).get(version, {})
-    url = meta.get("dist", {}).get("tarball")
-    files = files_from_tgz(tarball_bytes(name, version, url))
-    return Package(name, version, files, _manifest(files), meta, pack.get("time", {}).get(version))
+    dist = meta.get("dist") or {}
+    data = tarball_bytes(name, version, dist.get("tarball"))
+    if not _matches(data, dist):  # maybe only our cached copy is damaged
+        data = tarball_bytes(name, version, dist.get("tarball"), fresh=True)
+        if not _matches(data, dist):
+            raise ValueError(f"the tarball of {name}@{version} doesn't match the registry's own checksum")
+    files = files_from_tgz(data)
+    return Package(name, version, files, _manifest(files, strict=True), meta, pack.get("time", {}).get(version))
 
 
 def from_tgz_file(path: str | os.PathLike) -> Package:
@@ -163,7 +253,7 @@ def from_dir(path: str | os.PathLike) -> Package:
         # look only at the path inside the package: the package itself may sit
         # under some node_modules
         if p.is_file() and not {"node_modules", ".git"} & set(rel.parts):
-            files[rel.as_posix()] = b"" if p.stat().st_size > MAX_FILE else p.read_bytes()
+            files[rel.as_posix()] = p.read_bytes() if _wanted(p.name, p.stat().st_size) else b""
     man = _manifest(files)
     return Package(man.get("name", "?"), man.get("version", "?"), files, man)
 

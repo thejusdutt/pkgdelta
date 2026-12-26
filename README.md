@@ -88,13 +88,13 @@ pkgdelta audit package-lock.json            # every locked version (incident res
 pkgdelta local ./my-pkg-1.2.3.tgz           # before you publish: compare with your last release
 ```
 
-`--json` for machine output, `--no-osv` to skip the OSV lookup, `--against <version>` to pick the baseline yourself. Lockfiles: npm (v1–v3), pnpm (up to the pnpm 12 format), yarn (classic and Berry). A private registry: set `PKGDELTA_REGISTRY`.
+`--json` for machine output, `--no-osv` to skip the OSV lookup, `--against <version>` to pick the baseline yourself. Every tarball is checked against the checksum in the registry. Tarballs only come from the registry, never from a URL in the lockfile. Lockfiles: npm (v1–v3), pnpm (up to the pnpm 12 format), yarn (classic and Berry). A private registry: set `PKGDELTA_REGISTRY`.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Nothing blocked |
 | 1 | At least one version is blocked |
-| 2 | The check is incomplete: the lockfile can't be read, the registry or OSV can't be reached, or a package has no checksum to verify it by. `--allow-errors` turns this into 0 |
+| 2 | The check is incomplete: the lockfile can't be read, the registry or OSV can't be reached, a package has no checksum to verify it by, or a package is too large to read (over 512 MB unpacked). `--allow-errors` turns this into 0 |
 
 Packages that aren't on the registry (private ones) are listed but don't fail the check. Git and URL dependencies that your project or a package asks for aren't checked; they are named on stderr.
 
@@ -134,7 +134,7 @@ No. Provenance proves which pipeline built a release. The `keyv`, TanStack and R
 Releases with no payload in the tarball, payloads in a fresh dependency that has since been deleted, and code that assembles its host at run time (for example with `String.fromCharCode`). A patient attacker can also spread a change over several releases. The known misses are listed in [evaluation.md](docs/evaluation.md#what-it-misses-and-why).
 
 **Does it run package code or extract malware to disk?**
-No. Tarballs are read in memory. The evaluation corpus stays in its encrypted zips; the local cache is XOR-scrambled so nothing on disk is runnable or matches an antivirus signature.
+No. Tarballs are read in memory. The evaluation corpus stays in its encrypted zips; its cache is XOR-scrambled. For packages you check yourself, the original `.tgz` files are kept in `~/.cache/pkgdelta` (`PKGDELTA_CACHE` moves it). They are never unpacked there, but an antivirus may flag one.
 
 **How is this different from GuardDog or Socket?**
 They judge a version on its own. pkgdelta judges the change. On 2026 attacks that difference is most of the gap in the table above. GuardDog also answers a question pkgdelta doesn't: "is this package bad in itself?" If you want that answer too, run both.
